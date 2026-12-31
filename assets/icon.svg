@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#991B1B"/>
+      <stop offset="100%" stop-color="#7F1D1D"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
+  <rect x="10" y="10" width="108" height="108" rx="20" fill="none" stroke="#FDE68A" stroke-opacity="0.38" stroke-width="2.5"/>
+  <path d="M64 26 L69.8 41.2 L86 41.6 L73.1 51.4 L77.8 67 L64 57.7 L50.2 67 L54.9 51.4 L42 41.6 L58.2 41.2 Z" fill="#FDE68A" opacity="0.95"/>
+  <text x="64" y="99" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="28" font-weight="800" fill="#FFFFFF" letter-spacing="2">习概</text>
+</svg>
