@@ -1,4 +1,4 @@
-const CACHE_NAME = 'xigai-atlas-v4';
+const CACHE_NAME = 'xigai-atlas-v5';
 const ASSETS = [
   './',
   './index.html',

@@ -396,8 +396,15 @@
       }).join('');
     }
 
-    var mobileOptions = OUTLINE.map(function (it) {
-      return '<option value="' + it.id + '" ' + (it.id === item.id ? 'selected' : '') + '>' + esc(it.num + ' · ' + it.title) + '</option>';
+    var mobilePills = OUTLINE.map(function (it) {
+      var lv = state.mastery[it.id] || 0;
+      var dotCls = lv === 2 ? 'mq-dot s2' : (lv === 1 ? 'mq-dot s1' : 'mq-dot');
+      return (
+        '<button type="button" class="mq-pill ' + (it.id === item.id ? 'active' : '') + '" data-mq="' + it.id + '">' +
+          '<span>' + esc(it.num) + '</span>' +
+          '<span class="' + dotCls + '"></span>' +
+        '</button>'
+      );
     }).join('');
 
     var skHtml = item.skeleton.map(function (s, i) {
@@ -416,7 +423,7 @@
     var curLv = state.mastery[item.id] || 0;
 
     el.innerHTML =
-      '<select class="mobile-q-select" id="mobile-q-select" aria-label="切换题目">' + mobileOptions + '</select>' +
+      '<div class="mobile-q-strip" id="mobile-q-strip" aria-label="快速切换题目">' + mobilePills + '</div>' +
       '<div class="outline-layout">' +
         '<aside class="outline-sidebar">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;padding:2px 6px 8px;">' +
@@ -483,8 +490,13 @@
     el.querySelectorAll('[data-side-q]').forEach(function (btn) {
       btn.onclick = function () { openQuestion(btn.getAttribute('data-side-q')); };
     });
-    var ms = document.getElementById('mobile-q-select');
-    if (ms) ms.onchange = function (e) { openQuestion(e.target.value); };
+    el.querySelectorAll('[data-mq]').forEach(function (btn) {
+      btn.onclick = function () { openQuestion(btn.getAttribute('data-mq')); };
+    });
+    var activeMq = el.querySelector('.mq-pill.active');
+    if (activeMq && activeMq.scrollIntoView) {
+      activeMq.scrollIntoView({ inline: 'center', block: 'nearest' });
+    }
     var bov = document.getElementById('btn-open-overview');
     if (bov) bov.onclick = function () { ui.outlineViewMode = 'overview'; renderOutline(); };
     var bovi = document.getElementById('btn-overview-inline');
