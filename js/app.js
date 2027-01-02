@@ -205,7 +205,8 @@
       parts.push(stripCloze(item.plenum));
       var utter = new SpeechSynthesisUtterance(parts.join(' '));
       utter.lang = 'zh-CN';
-      utter.rate = state.ttsRate || 1.1;
+      var rateNum = Number(state.ttsRate || 1.1);
+      utter.rate = rateNum;
       utter.onend = function () {
         ui.ttsPlaying = false;
         if (ui.tab === 'outline') renderOutline();
@@ -217,7 +218,7 @@
       ui.ttsPlaying = true;
       window.speechSynthesis.speak(utter);
       renderOutline();
-      toast('🔊 开始语音听背（' + utter.rate + '×）');
+      toast('🔊 开始语音听背（' + rateNum.toFixed(1) + '×）');
     } catch (e) {
       ui.ttsPlaying = false;
       toast('语音启动失败，请重试');

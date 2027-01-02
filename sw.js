@@ -1,14 +1,14 @@
-const CACHE_NAME = 'xigai-atlas-v6';
+const CACHE_NAME = 'xigai-atlas-v7';
 const ASSETS = [
   './',
   './index.html',
   './manifest.json',
   './assets/icon.svg',
-  './css/style.css',
-  './js/data-outline.js',
-  './js/data-quiz.js',
-  './js/data-extra.js',
-  './js/app.js'
+  './css/style.css?v=2.1',
+  './js/data-outline.js?v=2.1',
+  './js/data-quiz.js?v=2.1',
+  './js/data-extra.js?v=2.1',
+  './js/app.js?v=2.1'
 ];
 
 self.addEventListener('install', (event) => {
