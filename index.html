@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="robots" content="noindex, nofollow" />
   <meta name="theme-color" content="#991B1B" />
-  <meta name="description" content="习概通 · XiGai Atlas — 《习近平新时代中国特色社会主义思想概论》期末闭卷冲刺助手：14 道思考题互动挖空背诵、50 道巩固选择题库、高频易混词闪卡、二十届四中/五中全会纲领与主观大题模拟自评。" />
+  <meta name="description" content="习概通 · XiGai Atlas — 《习近平新时代中国特色社会主义思想概论》期末闭卷冲刺助手：14 道思考题三级挖空/盲背与语音听背、60 道巩固选择题库、高频易混词闪卡、二十届四中/五中全会纲领与 4 套主观大题模拟自评。" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="习概通" />
-  <title>习概通 · XiGai Atlas — 期末 14 题背诵与刷题冲刺</title>
+  <title>习概通 · XiGai Atlas — 期末 14 题背诵与 60 题刷题冲刺</title>
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
   <link rel="apple-touch-icon" href="assets/icon.svg" />
@@ -30,20 +30,23 @@
       <nav class="desktop-nav" aria-label="主导航">
         <button type="button" class="nav-pill active" data-tab="home">总览冲刺</button>
         <button type="button" class="nav-pill" data-tab="outline">提纲挖空 <span class="nav-badge" id="badge-mastered">0/14</span></button>
-        <button type="button" class="nav-pill" data-tab="quiz">50题刷题 <span class="nav-badge badge-warn" id="badge-wrong" style="display:none;">0错</span></button>
+        <button type="button" class="nav-pill" data-tab="quiz">60题刷题 <span class="nav-badge badge-warn" id="badge-wrong" style="display:none;">0错</span></button>
         <button type="button" class="nav-pill" data-tab="flashcards">闪卡速记</button>
         <button type="button" class="nav-pill" data-tab="plenum">全会·易混</button>
         <button type="button" class="nav-pill" data-tab="mock">模拟大题</button>
       </nav>
 
       <div class="topbar-actions">
+        <button type="button" class="icon-btn" id="btn-global-search" title="全站瞬搜（快捷键 /）" aria-label="全站搜索">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        </button>
         <button type="button" class="icon-btn" id="btn-fontsize" title="切换字号（标准 / 偏大）" aria-label="切换字号">
           <span id="fontsize-label">A</span>
         </button>
         <button type="button" class="icon-btn" id="btn-theme" title="切换阅读主题（纸白 / 护眼 / 暗黑）" aria-label="切换主题">
           <span id="theme-label">纸</span>
         </button>
-        <button type="button" class="icon-btn" id="btn-backup" title="进度备份与重置" aria-label="进度备份与设置">
+        <button type="button" class="icon-btn" id="btn-backup" title="进度同步、备份与重置" aria-label="进度同步与设置">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
       </div>
@@ -60,6 +63,9 @@
     <section class="view" id="view-mock" aria-label="模拟大题"></section>
   </main>
 
+  <!-- 手机/平板竖屏提纲页专属拇指快捷背诵条 -->
+  <div class="mobile-study-dock" id="mobile-study-dock" aria-label="快捷背诵工具栏"></div>
+
   <!-- 移动端底部导航栏 -->
   <nav class="mobile-tabbar" id="mobile-tabbar" aria-label="移动端导航">
     <button type="button" class="tab-item active" data-tab="home">
@@ -72,7 +78,7 @@
     </button>
     <button type="button" class="tab-item" data-tab="quiz">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-      <span>刷50题</span>
+      <span>刷60题</span>
     </button>
     <button type="button" class="tab-item" data-tab="flashcards">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
@@ -92,7 +98,7 @@
   <div id="modal-root"></div>
   <div id="toast-root" aria-live="polite"></div>
 
-  <!-- 数据与主引擎（零外部依赖，直接双击 file:// 或局域网均可运行） -->
+  <!-- 数据与主引擎（零外部依赖，直接双击 file:// 或 GitHub Pages 离线运行） -->
   <script src="./js/data-outline.js"></script>
   <script src="./js/data-quiz.js"></script>
   <script src="./js/data-extra.js"></script>

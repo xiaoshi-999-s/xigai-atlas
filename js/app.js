@@ -1,6 +1,6 @@
 /* ============================================================================
-   习概通 · XiGai Atlas — 完整交互引擎
-   零外部依赖 · 本地持久化 · 挖空背诵 · 50题刷题 · 闪卡队列 · 模拟大题计时自评
+   习概通 · XiGai Atlas (V2) — 深度优化交互引擎
+   三级闭卷背诵(精背/挖空/盲背) · 语音听背 · 60题双乱序刷题 · 全站瞬搜 · 4套模拟卷 · 口令跨端同步
    ============================================================================ */
 
 (function () {
@@ -18,28 +18,30 @@
 
   var THEMES = ['paper', 'sepia', 'ink'];
   var THEME_LABEL = { paper: '纸', sepia: '护', ink: '夜' };
+  var TTS_RATES = [0.9, 1.1, 1.3];
 
   var state = loadState();
   var ui = {
     tab: 'home',
-    // home filters
+    // home
     homeTier: 'ALL',
     homeSearch: '',
     // outline
     outlineId: 'q14',
     outlineViewMode: 'detail', // detail | overview
-    outlineCloze: false,
+    outlineRecall: 'study',    // study | cloze | blind
     outlineShowFull: false,
+    ttsPlaying: false,
     // quiz
-    quizScope: 'all',
-    quizMode: 'practice', // practice | exam
+    quizScope: 'all',          // all | m1..m4 | single | multi | wrong | topic:q14 | singleId:12
+    quizMode: 'practice',      // practice | exam
     quizShuffle: false,
     quizList: [],
     quizIdx: 0,
-    quizAnswers: {}, // { [qId]: ['A'] }
-    quizChecked: {}, // { [qId]: true }
+    quizAnswers: {},
+    quizChecked: {},
     quizExamSubmitted: false,
-    quizStartTs: null,
+    quizAutoTimer: null,
     // flashcards
     fcCat: 'all',
     fcQueue: [],
@@ -50,6 +52,7 @@
     // mock
     mockId: MOCKS[0] ? MOCKS[0].id : 'mock1',
     mockShowRubric: false,
+    mockShowSample: false,
     mockRemainSec: (MOCKS[0] ? MOCKS[0].minutes : 35) * 60,
     mockTimerId: null,
     mockRunning: false
@@ -63,7 +66,10 @@
       planDone: {},
       wrongIds: [],
       quizStats: { answered: 0, correct: 0 },
+      quizAutoNext: false,
       fcStatus: {},
+      notes: {},
+      ttsRate: 1.1,
       mockDrafts: {},
       mockChecks: {}
     };
@@ -95,6 +101,10 @@
       .replace(/"/g, '&quot;');
   }
 
+  function stripCloze(str) {
+    return String(str || '').replace(/\{\{([^}]+)\}\}/g, '$1');
+  }
+
   function renderCloze(text, isHidden) {
     var safe = esc(text);
     return safe.replace(/\{\{([^}]+)\}\}/g, function (_, term) {
@@ -108,7 +118,7 @@
     if (!root) return;
     root.innerHTML = '<div class="toast-msg">' + esc(msg) + '</div>';
     clearTimeout(toast._t);
-    toast._t = setTimeout(function () { root.innerHTML = ''; }, 2200);
+    toast._t = setTimeout(function () { root.innerHTML = ''; }, 2300);
   }
 
   function applyThemeAndFont() {
@@ -130,6 +140,22 @@
     return OUTLINE.filter(function (x) { return x.type === 'core'; });
   }
 
+  function getLinkedQuizForTopic(item) {
+    var escapedNum = item.num.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    var re = new RegExp('(?:^|[^0-9A-Za-z])' + escapedNum + '(?![0-9])', 'i');
+    return QUIZ.filter(function (q) { return re.test(q.ref || ''); });
+  }
+
+  function getNextRecommendedQuestion() {
+    var order = ['S', 'A', 'B', 'EXT'];
+    for (var i = 0; i < order.length; i++) {
+      var list = OUTLINE.filter(function (x) { return x.tier === order[i]; });
+      var unmastered = list.find(function (x) { return (state.mastery[x.id] || 0) < 2; });
+      if (unmastered) return unmastered;
+    }
+    return OUTLINE.find(function (x) { return x.id === 'q14'; }) || OUTLINE[0];
+  }
+
   function updateTopBadges() {
     var core = getCoreItems();
     var masteredCount = core.filter(function (x) { return state.mastery[x.id] === 2; }).length;
@@ -144,8 +170,107 @@
     }
   }
 
+  // ---- 语音听背（原生 Web Speech API） ----
+  function stopTts(silent) {
+    if (typeof window.speechSynthesis !== 'undefined') {
+      try { window.speechSynthesis.cancel(); } catch (e) {}
+    }
+    var wasPlaying = ui.ttsPlaying;
+    ui.ttsPlaying = false;
+    if (wasPlaying && !silent && ui.tab === 'outline') {
+      renderOutline();
+    }
+  }
+
+  function toggleTtsForItem(item) {
+    if (typeof window.speechSynthesis === 'undefined') {
+      toast('当前浏览器不支持原生语音朗读');
+      return;
+    }
+    if (ui.ttsPlaying) {
+      stopTts(true);
+      renderOutline();
+      toast('已停止语音听背');
+      return;
+    }
+    try {
+      window.speechSynthesis.cancel();
+      var parts = [
+        item.num + '，' + item.title,
+        '答题逻辑骨架：' + item.skeleton.join('，接着，') + '。'
+      ];
+      item.points.forEach(function (p, i) {
+        parts.push('第' + (i + 1) + '点，' + p.label + '。' + stripCloze(p.text));
+      });
+      parts.push(stripCloze(item.plenum));
+      var utter = new SpeechSynthesisUtterance(parts.join(' '));
+      utter.lang = 'zh-CN';
+      utter.rate = state.ttsRate || 1.1;
+      utter.onend = function () {
+        ui.ttsPlaying = false;
+        if (ui.tab === 'outline') renderOutline();
+      };
+      utter.onerror = function () {
+        ui.ttsPlaying = false;
+        if (ui.tab === 'outline') renderOutline();
+      };
+      ui.ttsPlaying = true;
+      window.speechSynthesis.speak(utter);
+      renderOutline();
+      toast('🔊 开始语音听背（' + utter.rate + '×）');
+    } catch (e) {
+      ui.ttsPlaying = false;
+      toast('语音启动失败，请重试');
+    }
+  }
+
+  function updateMobileDock() {
+    var dock = document.getElementById('mobile-study-dock');
+    if (!dock) return;
+    if (ui.tab !== 'outline' || ui.outlineViewMode !== 'detail') {
+      dock.classList.remove('show');
+      dock.innerHTML = '';
+      return;
+    }
+    var idx = OUTLINE.findIndex(function (x) { return x.id === ui.outlineId; });
+    if (idx < 0) idx = 0;
+    var item = OUTLINE[idx];
+    var lv = state.mastery[item.id] || 0;
+    var modeTxt = ui.outlineRecall === 'study' ? '🙈挖空' : (ui.outlineRecall === 'cloze' ? '🧠盲背' : '👁精背');
+
+    dock.classList.add('show');
+    dock.innerHTML =
+      '<button type="button" class="dock-btn ' + (ui.outlineRecall !== 'study' ? 'on' : '') + '" id="dock-recall">' + modeTxt + '</button>' +
+      '<button type="button" class="dock-btn ' + (ui.ttsPlaying ? 'on' : '') + '" id="dock-tts">' + (ui.ttsPlaying ? '⏹停读' : '🔊听背') + '</button>' +
+      '<button type="button" class="dock-btn" id="dock-prev" ' + (idx === 0 ? 'disabled' : '') + '>←上题</button>' +
+      '<button type="button" class="dock-btn" id="dock-next" ' + (idx === OUTLINE.length - 1 ? 'disabled' : '') + '>下题→</button>' +
+      '<button type="button" class="dock-btn ' + (lv === 2 ? 'ok' : '') + '" id="dock-done">' + (lv === 2 ? '✓已会' : '○会背') + '</button>';
+
+    document.getElementById('dock-recall').onclick = function () { cycleRecallMode(); };
+    document.getElementById('dock-tts').onclick = function () { toggleTtsForItem(item); };
+    document.getElementById('dock-prev').onclick = function () { if (idx > 0) openQuestion(OUTLINE[idx - 1].id); };
+    document.getElementById('dock-next').onclick = function () { if (idx < OUTLINE.length - 1) openQuestion(OUTLINE[idx + 1].id); };
+    document.getElementById('dock-done').onclick = function () {
+      state.mastery[item.id] = lv === 2 ? 1 : 2;
+      saveState();
+      renderOutline();
+      toast(state.mastery[item.id] === 2 ? '已标记为【会默写】' : '已切换为【已熟悉】');
+    };
+  }
+
+  function cycleRecallMode() {
+    var order = ['study', 'cloze', 'blind'];
+    var next = order[(order.indexOf(ui.outlineRecall) + 1) % order.length];
+    ui.outlineRecall = next;
+    renderOutline();
+    var msg = { study: '已切换：精背高亮模式', cloze: '已切换：关键词挖空模式（点击色块逐词核对）', blind: '已切换：闭卷盲背模式（点击单条卡片揭晓核对）' }[next];
+    toast(msg);
+  }
+
   function switchTab(tab) {
     if (!tab) return;
+    if (ui.tab === 'outline' && tab !== 'outline') stopTts(true);
+    clearTimeout(ui.quizAutoTimer);
     ui.tab = tab;
     document.querySelectorAll('.view').forEach(function (v) {
       v.classList.toggle('active', v.id === 'view-' + tab);
@@ -154,6 +279,7 @@
       b.classList.toggle('active', b.getAttribute('data-tab') === tab);
     });
     renderCurrentTab();
+    updateMobileDock();
     window.scrollTo({ top: 0, behavior: 'instant' });
   }
 
@@ -167,10 +293,18 @@
   }
 
   function openQuestion(qId) {
+    stopTts(true);
     ui.outlineId = qId;
     ui.outlineViewMode = 'detail';
     ui.outlineShowFull = false;
     switchTab('outline');
+  }
+
+  function openTopicQuiz(qId) {
+    ui.quizScope = 'topic:' + qId;
+    ui.quizMode = 'practice';
+    initQuizSession();
+    switchTab('quiz');
   }
 
   function tierBadge(item) {
@@ -202,25 +336,39 @@
 
     var now = new Date();
     var diffDays = Math.max(0, Math.ceil((EXAM_DATE.getTime() - now.getTime()) / (1000 * 3600 * 24)));
+    var mm = String(now.getMonth() + 1);
+    var dd = String(now.getDate());
+    var todayStr = (mm.length < 2 ? '0' + mm : mm) + '/' + (dd.length < 2 ? '0' + dd : dd);
 
-    var filtered = OUTLINE.filter(function (item) {
-      if (ui.homeTier !== 'ALL' && item.tier !== ui.homeTier) return false;
-      if (ui.homeSearch.trim()) {
-        var kw = ui.homeSearch.trim().toLowerCase();
-        var hay = (item.num + ' ' + item.title + ' ' + item.chapter + ' ' + item.tags.join(' ')).toLowerCase();
-        if (hay.indexOf(kw) === -1) return false;
-      }
-      return true;
-    });
+    var nextRec = getNextRecommendedQuestion();
+    var sAll = core.filter(function (x) { return x.tier === 'S'; });
+    var aAll = core.filter(function (x) { return x.tier === 'A'; });
+    var bAll = core.filter(function (x) { return x.tier === 'B'; });
+    var sDone = sAll.filter(function (x) { return state.mastery[x.id] === 2; }).length;
+    var aDone = aAll.filter(function (x) { return state.mastery[x.id] === 2; }).length;
+    var bDone = bAll.filter(function (x) { return state.mastery[x.id] === 2; }).length;
+
+    function filterOutlineList() {
+      return OUTLINE.filter(function (item) {
+        if (ui.homeTier !== 'ALL' && item.tier !== ui.homeTier) return false;
+        if (ui.homeSearch.trim()) {
+          var kw = ui.homeSearch.trim().toLowerCase();
+          var hay = (item.num + ' ' + item.title + ' ' + item.chapter + ' ' + item.tags.join(' ')).toLowerCase();
+          if (hay.indexOf(kw) === -1) return false;
+        }
+        return true;
+      });
+    }
 
     function buildHomeGridHtml(list) {
       if (!list.length) return '<div style="color:var(--ink-3);padding:16px;">未找到匹配题目，请清空筛选关键词。</div>';
       return list.map(function (item) {
         var lv = state.mastery[item.id] || 0;
+        var hasNote = !!(state.notes && state.notes[item.id] && state.notes[item.id].trim());
         return (
           '<div class="q-card" data-open-q="' + item.id + '">' +
             '<div class="q-card-top">' +
-              '<span style="font-weight:800;color:var(--accent-ink);">' + esc(item.num) + '</span>' +
+              '<span style="font-weight:800;color:var(--accent-ink);">' + esc(item.num) + (hasNote ? ' ✏️' : '') + '</span>' +
               tierBadge(item) +
             '</div>' +
             '<div class="q-card-title">' + esc(item.title) + '</div>' +
@@ -232,16 +380,24 @@
         );
       }).join('');
     }
-    var cardsHtml = buildHomeGridHtml(filtered);
+
+    var cardsHtml = buildHomeGridHtml(filterOutlineList());
 
     var planHtml = PLAN.map(function (p, idx) {
       var done = !!state.planDone[idx];
+      var isToday = p.date === todayStr;
+      var jumps = (p.items || []).map(function (qid) {
+        var found = OUTLINE.find(function (x) { return x.id === qid; });
+        if (!found) return '';
+        return '<button type="button" class="plan-jump-chip" data-plan-jump="' + qid + '">' + esc(found.num) + ' →</button>';
+      }).join('');
       return (
-        '<div class="plan-item ' + (done ? 'done' : '') + '" data-toggle-plan="' + idx + '">' +
+        '<div class="plan-item ' + (done ? 'done' : '') + (isToday ? ' is-today' : '') + '" data-toggle-plan="' + idx + '">' +
           '<span class="plan-check">' + (done ? '✓' : '') + '</span>' +
-          '<div>' +
-            '<div><span class="plan-day">' + esc(p.day) + ' (' + esc(p.date) + ')</span></div>' +
+          '<div style="flex:1;min-width:0;">' +
+            '<div><span class="plan-day">' + esc(p.day) + ' (' + esc(p.date) + ')</span>' + (isToday ? '<span class="today-pill">今日冲刺</span>' : '') + '</div>' +
             '<div class="plan-text">' + esc(p.focus) + '</div>' +
+            (jumps ? '<div class="plan-jumps">' + jumps + '</div>' : '') +
           '</div>' +
         '</div>'
       );
@@ -251,12 +407,12 @@
       '<div class="hero-banner">' +
         '<div>' +
           '<div class="hero-eyebrow">2027-01-09 闭卷期末冲刺 · 结合二十届四中/五中全会</div>' +
-          '<h1 class="hero-title">《习概》14 题精背与 50 题巩固系统</h1>' +
-          '<p class="hero-desc">整合老师考纲 14 道思考题、网盘计算机专业老师 12 题重点、二十届四中全会“十五五”规划建议与二十届五中全会全面从严治党《决定》，支持一键挖空背诵、50 题错题闭环与大题计时自评。</p>' +
+          '<h1 class="hero-title">《习概》14 题精背与 60 题巩固系统</h1>' +
+          '<p class="hero-desc">支持「精背 / 挖空 / 闭卷盲背」三级背诵、中文语音听背、60 题双乱序刷题与 4 套高仿真主观大题自评。按 <strong>/</strong> 随时全站瞬搜。</p>' +
           '<div class="hero-actions">' +
-            '<button type="button" class="hero-btn-white" id="hero-go-q14">头号必背：Q14 习近平党建思想 →</button>' +
-            '<button type="button" class="hero-btn-ghost" id="hero-go-quiz">立刻刷 50 道巩固选择题</button>' +
-            '<button type="button" class="hero-btn-ghost" id="hero-go-mock">做高危模拟大题</button>' +
+            '<button type="button" class="hero-btn-white" id="hero-go-rec">推荐先背：' + esc(nextRec.num) + ' ' + esc(nextRec.title.replace(/^如何理解|^如何/, '').slice(0, 12)) + '… →</button>' +
+            '<button type="button" class="hero-btn-ghost" id="hero-go-quiz">刷 60 道巩固题</button>' +
+            '<button type="button" class="hero-btn-ghost" id="hero-go-mock">做 4 套模拟大题</button>' +
           '</div>' +
         '</div>' +
         '<div class="hero-stats">' +
@@ -267,16 +423,31 @@
         '</div>' +
       '</div>' +
 
+      '<div class="tier-progress-grid">' +
+        '<div class="tp-card" data-home-tier-jump="S">' +
+          '<div class="tp-head"><span style="color:var(--accent-ink);">S级头号必背（优先攻克）</span><span>' + sDone + ' / ' + sAll.length + '</span></div>' +
+          '<div class="tp-track"><div class="tp-fill s" style="width:' + Math.round((sDone / sAll.length) * 100) + '%;"></div></div>' +
+        '</div>' +
+        '<div class="tp-card" data-home-tier-jump="A">' +
+          '<div class="tp-head"><span style="color:var(--gold);">A级重点论述</span><span>' + aDone + ' / ' + aAll.length + '</span></div>' +
+          '<div class="tp-track"><div class="tp-fill a" style="width:' + Math.round((aDone / aAll.length) * 100) + '%;"></div></div>' +
+        '</div>' +
+        '<div class="tp-card" data-home-tier-jump="B">' +
+          '<div class="tp-head"><span style="color:var(--info);">B级常规必背</span><span>' + bDone + ' / ' + bAll.length + '</span></div>' +
+          '<div class="tp-track"><div class="tp-fill b" style="width:' + Math.round((bDone / bAll.length) * 100) + '%;"></div></div>' +
+        '</div>' +
+      '</div>' +
+
       '<div class="exam-notice-strip">' +
         '<span>📅 考试时间：2027-01-09（14:00-15:30 / 16:30-18:00 两场闭卷）</span>' +
         '<span>📝 题型：论述题 3×20分（60分） + 材料题 1×40分（40分）</span>' +
-        '<span>✒️ 科大讯飞线上阅卷：0.5mm黑笔分点作答、不超答题框、带2B铅笔涂一卡通号</span>' +
+        '<span>✒️ 线上阅卷：0.5mm黑笔分点作答、不超答题框、带2B铅笔涂一卡通号</span>' +
       '</div>' +
 
       '<div class="card">' +
         '<div class="section-head">' +
           '<h2 class="section-title">考纲 14 道思考题 + 6 道拓展重点矩阵</h2>' +
-          '<span class="section-sub">点击任意题目进入【互动挖空 + 规范范文】精背页</span>' +
+          '<span class="section-sub">点击题目进入【三档挖空盲背 + 语音听背 + 规范范文】</span>' +
         '</div>' +
         '<div class="search-row">' +
           '<div class="pill-bar">' +
@@ -285,7 +456,7 @@
               return '<button type="button" class="filter-pill ' + (ui.homeTier === t ? 'active' : '') + '" data-home-tier="' + t + '">' + lbl + '</button>';
             }).join('') +
           '</div>' +
-          '<input type="search" id="home-search-input" class="search-input" placeholder="搜索题干 / 章节 / 关键词..." value="' + esc(ui.homeSearch) + '" />' +
+          '<input type="search" id="home-search-input" class="search-input" placeholder="筛选题干 / 章节 / 关键词..." value="' + esc(ui.homeSearch) + '" />' +
         '</div>' +
         '<div class="q-grid" id="home-q-grid">' + cardsHtml + '</div>' +
       '</div>' +
@@ -293,18 +464,22 @@
       '<div class="card">' +
         '<div class="section-head">' +
           '<h2 class="section-title">9 天闭卷冲刺打卡计划（12/31 – 01/08）</h2>' +
-          '<span class="section-sub">点击条目即可打卡记录进度</span>' +
+          '<span class="section-sub">自动标记今日任务，点击题号徽章直达精背页</span>' +
         '</div>' +
         '<div class="plan-list">' + planHtml + '</div>' +
       '</div>';
 
-    document.getElementById('hero-go-q14').onclick = function () { openQuestion('q14'); };
+    document.getElementById('hero-go-rec').onclick = function () { openQuestion(nextRec.id); };
     document.getElementById('hero-go-quiz').onclick = function () { switchTab('quiz'); };
     document.getElementById('hero-go-mock').onclick = function () { switchTab('mock'); };
 
-    el.querySelectorAll('[data-home-tier]').forEach(function (btn) {
-      btn.onclick = function () { ui.homeTier = btn.getAttribute('data-home-tier'); renderHome(); };
+    el.querySelectorAll('[data-home-tier], [data-home-tier-jump]').forEach(function (btn) {
+      btn.onclick = function () {
+        ui.homeTier = btn.getAttribute('data-home-tier') || btn.getAttribute('data-home-tier-jump');
+        renderHome();
+      };
     });
+
     function bindHomeCards() {
       el.querySelectorAll('[data-open-q]').forEach(function (card) {
         card.onclick = function () { openQuestion(card.getAttribute('data-open-q')); };
@@ -318,19 +493,17 @@
         ui.homeSearch = e.target.value;
         var grid = document.getElementById('home-q-grid');
         if (!grid) return;
-        var list = OUTLINE.filter(function (item) {
-          if (ui.homeTier !== 'ALL' && item.tier !== ui.homeTier) return false;
-          if (ui.homeSearch.trim()) {
-            var kw = ui.homeSearch.trim().toLowerCase();
-            var hay = (item.num + ' ' + item.title + ' ' + item.chapter + ' ' + item.tags.join(' ')).toLowerCase();
-            if (hay.indexOf(kw) === -1) return false;
-          }
-          return true;
-        });
-        grid.innerHTML = buildHomeGridHtml(list);
+        grid.innerHTML = buildHomeGridHtml(filterOutlineList());
         bindHomeCards();
       };
     }
+
+    el.querySelectorAll('[data-plan-jump]').forEach(function (btn) {
+      btn.onclick = function (e) {
+        e.stopPropagation();
+        openQuestion(btn.getAttribute('data-plan-jump'));
+      };
+    });
     el.querySelectorAll('[data-toggle-plan]').forEach(function (row) {
       row.onclick = function () {
         var idx = row.getAttribute('data-toggle-plan');
@@ -342,7 +515,7 @@
   }
 
   // ==========================================================================
-  // 2. 提纲精背与互动挖空
+  // 2. 提纲精背 + 三级渐进背诵 + 语音听背 + 个人便签
   // ==========================================================================
   function renderOutline() {
     var el = document.getElementById('view-outline');
@@ -367,15 +540,20 @@
         '<div class="card">' +
           '<div class="section-head">' +
             '<h2 class="section-title">考前 10 分钟 · 全 20 题一页总骨架速览</h2>' +
-            '<button type="button" class="btn btn-primary" id="btn-back-detail">返回逐题挖空精背</button>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+              '<button type="button" class="btn btn-sm" id="btn-print-overview">🖨 打印/存 PDF</button>' +
+              '<button type="button" class="btn btn-primary btn-sm" id="btn-back-detail">返回逐题挖空精背</button>' +
+            '</div>' +
           '</div>' +
           '<div class="table-wrap"><table class="data-table"><thead><tr><th>题号</th><th>思考题与教材定位</th><th>考场默写逻辑骨架</th><th>进度</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
         '</div>';
 
-      document.getElementById('btn-back-detail').onclick = function () { ui.outlineViewMode = 'detail'; renderOutline(); };
+      document.getElementById('btn-print-overview').onclick = function () { window.print(); };
+      document.getElementById('btn-back-detail').onclick = function () { ui.outlineViewMode = 'detail'; renderOutline(); updateMobileDock(); };
       el.querySelectorAll('[data-jump-q]').forEach(function (tr) {
         tr.onclick = function () { openQuestion(tr.getAttribute('data-jump-q')); };
       });
+      updateMobileDock();
       return;
     }
 
@@ -411,16 +589,21 @@
       return '<span class="sk-node"><span class="sk-step">' + esc(s) + '</span>' + (i < item.skeleton.length - 1 ? '<span class="sk-arrow">→</span>' : '') + '</span>';
     }).join('');
 
+    var isCloze = ui.outlineRecall === 'cloze';
+    var isBlind = ui.outlineRecall === 'blind';
+
     var pointsHtml = item.points.map(function (pt, i) {
       return (
-        '<div class="point-card">' +
+        '<div class="point-card ' + (isBlind ? 'blind' : '') + '" data-point-idx="' + i + '">' +
           '<div class="point-label">' + (i + 1) + '. ' + esc(pt.label) + '</div>' +
-          '<div class="point-text">' + renderCloze(pt.text, ui.outlineCloze) + '</div>' +
+          '<div class="point-text">' + renderCloze(pt.text, isCloze) + '</div>' +
         '</div>'
       );
     }).join('');
 
+    var linkedQuiz = getLinkedQuizForTopic(item);
     var curLv = state.mastery[item.id] || 0;
+    var noteVal = (state.notes && state.notes[item.id]) || '';
 
     el.innerHTML =
       '<div class="mobile-q-strip" id="mobile-q-strip" aria-label="快速切换题目">' + mobilePills + '</div>' +
@@ -442,11 +625,13 @@
               tierBadge(item) +
               '<span class="section-sub">' + esc(item.chapter) + '</span>' +
             '</div>' +
-            '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
-              '<button type="button" class="btn btn-sm" id="btn-overview-inline">一页总骨架</button>' +
-              '<button type="button" class="btn ' + (ui.outlineCloze ? 'btn-primary' : 'btn-soft') + ' btn-sm" id="btn-toggle-cloze">' +
-                (ui.outlineCloze ? '👁 恢复显示全部得分词' : '🙈 一键挖空背诵（Space）') +
-              '</button>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">' +
+              '<div class="seg-control" role="group" aria-label="三级背诵模式">' +
+                '<button type="button" class="seg-btn ' + (ui.outlineRecall === 'study' ? 'active' : '') + '" data-recall="study">👁 精背</button>' +
+                '<button type="button" class="seg-btn ' + (ui.outlineRecall === 'cloze' ? 'active' : '') + '" data-recall="cloze">🙈 挖空</button>' +
+                '<button type="button" class="seg-btn ' + (ui.outlineRecall === 'blind' ? 'active' : '') + '" data-recall="blind">🧠 盲背</button>' +
+              '</div>' +
+              '<button type="button" class="btn btn-sm" id="btn-overview-inline">一页骨架</button>' +
             '</div>' +
           '</div>' +
 
@@ -456,10 +641,21 @@
             '<span id="cloze-counter" style="margin-left:auto;font-weight:700;color:var(--accent-ink);"></span>' +
           '</div>' +
 
+          '<div class="tts-bar">' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+              '<button type="button" class="btn btn-sm ' + (ui.ttsPlaying ? 'btn-primary' : 'btn-soft') + '" id="btn-tts-play">' +
+                (ui.ttsPlaying ? '<span class="tts-dot"></span>停止听背' : '🔊 语音听背本题') +
+              '</button>' +
+              '<button type="button" class="btn btn-sm" id="btn-tts-rate" title="切换语速">语速 ' + (state.ttsRate || 1.1) + '×</button>' +
+              (linkedQuiz.length > 0 ? '<button type="button" class="btn btn-sm" id="btn-linked-quiz">🎯 测关联选择题 (' + linkedQuiz.length + ')</button>' : '') +
+            '</div>' +
+            '<span style="font-size:12px;color:var(--ink-3);">快捷键：Space 切模式 · ←/→ 切题</span>' +
+          '</div>' +
+
           '<div class="skeleton-flow" aria-label="答题逻辑骨架">' + skHtml + '</div>' +
           '<div class="point-list">' + pointsHtml + '</div>' +
 
-          '<div class="plenum-box"><strong>📌 </strong>' + renderCloze(item.plenum, ui.outlineCloze) + '</div>' +
+          '<div class="plenum-box"><strong>📌 </strong>' + renderCloze(item.plenum, isCloze) + '</div>' +
           '<div class="pitfall-box">⚠️ 避坑提醒：' + esc(item.pitfall) + '</div>' +
 
           '<div class="full-answer-box">' +
@@ -468,6 +664,11 @@
               '<span>' + (ui.outlineShowFull ? '收起 ▲' : '展开 ▼') + '</span>' +
             '</button>' +
             (ui.outlineShowFull ? '<div class="full-answer-body">' + esc(item.fullAnswer) + '</div>' : '') +
+          '</div>' +
+
+          '<div class="note-box">' +
+            '<div style="font-size:13px;font-weight:800;color:var(--ink-2);">✏️ 我的助记口诀 / 老师课堂补充（自动本地保存）</div>' +
+            '<textarea class="note-textarea" id="q-personal-note" placeholder="例如：把难记的关键词编成顺口溜，或记录老师画的重点...">' + esc(noteVal) + '</textarea>' +
           '</div>' +
 
           '<div class="mastery-bar">' +
@@ -485,7 +686,9 @@
       '</div>';
 
     bindClozeInteractions(el);
+    bindBlindCards(el);
     updateClozeCounter(el);
+    updateMobileDock();
 
     el.querySelectorAll('[data-side-q]').forEach(function (btn) {
       btn.onclick = function () { openQuestion(btn.getAttribute('data-side-q')); };
@@ -497,20 +700,44 @@
     if (activeMq && activeMq.scrollIntoView) {
       activeMq.scrollIntoView({ inline: 'center', block: 'nearest' });
     }
-    var bov = document.getElementById('btn-open-overview');
-    if (bov) bov.onclick = function () { ui.outlineViewMode = 'overview'; renderOutline(); };
-    var bovi = document.getElementById('btn-overview-inline');
-    if (bovi) bovi.onclick = function () { ui.outlineViewMode = 'overview'; renderOutline(); };
 
-    document.getElementById('btn-toggle-cloze').onclick = function () {
-      ui.outlineCloze = !ui.outlineCloze;
-      renderOutline();
-      toast(ui.outlineCloze ? '已开启挖空模式，点击黑色色块逐个核对' : '已显示全部关键词');
+    el.querySelectorAll('[data-recall]').forEach(function (btn) {
+      btn.onclick = function () {
+        ui.outlineRecall = btn.getAttribute('data-recall');
+        renderOutline();
+      };
+    });
+
+    var bov = document.getElementById('btn-open-overview');
+    if (bov) bov.onclick = function () { stopTts(true); ui.outlineViewMode = 'overview'; renderOutline(); };
+    var bovi = document.getElementById('btn-overview-inline');
+    if (bovi) bovi.onclick = function () { stopTts(true); ui.outlineViewMode = 'overview'; renderOutline(); };
+
+    document.getElementById('btn-tts-play').onclick = function () { toggleTtsForItem(item); };
+    document.getElementById('btn-tts-rate').onclick = function () {
+      var ri = TTS_RATES.indexOf(state.ttsRate || 1.1);
+      state.ttsRate = TTS_RATES[(ri + 1) % TTS_RATES.length];
+      saveState();
+      if (ui.ttsPlaying) { stopTts(true); toggleTtsForItem(item); }
+      else renderOutline();
+      toast('朗读语速已设为 ' + state.ttsRate + '×');
     };
+    var lqBtn = document.getElementById('btn-linked-quiz');
+    if (lqBtn) lqBtn.onclick = function () { openTopicQuiz(item.id); };
+
     document.getElementById('btn-toggle-full').onclick = function () {
       ui.outlineShowFull = !ui.outlineShowFull;
       renderOutline();
     };
+    var noteEl = document.getElementById('q-personal-note');
+    if (noteEl) {
+      noteEl.oninput = function (e) {
+        if (!state.notes) state.notes = {};
+        state.notes[item.id] = e.target.value;
+        saveState();
+      };
+    }
+
     el.querySelectorAll('[data-set-m]').forEach(function (btn) {
       btn.onclick = function () {
         var val = parseInt(btn.getAttribute('data-set-m'), 10);
@@ -528,9 +755,19 @@
     };
   }
 
+  function bindBlindCards(container) {
+    container.querySelectorAll('.point-card.blind').forEach(function (card) {
+      card.onclick = function () {
+        card.classList.toggle('unveiled');
+        updateClozeCounter(container);
+      };
+    });
+  }
+
   function bindClozeInteractions(container) {
     container.querySelectorAll('.cloze-term').forEach(function (span) {
-      function toggle() {
+      function toggle(e) {
+        if (e) e.stopPropagation();
         if (span.classList.contains('hidden')) {
           span.classList.remove('hidden');
           span.classList.add('revealed');
@@ -542,7 +779,7 @@
       }
       span.onclick = toggle;
       span.onkeydown = function (e) {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); }
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(e); }
       };
     });
   }
@@ -550,46 +787,82 @@
   function updateClozeCounter(container) {
     var counter = container.querySelector('#cloze-counter');
     if (!counter) return;
+    if (ui.outlineRecall === 'blind') {
+      var cards = container.querySelectorAll('.point-card.blind');
+      var unveiled = container.querySelectorAll('.point-card.blind.unveiled');
+      counter.textContent = '闭卷盲背：已揭晓 ' + unveiled.length + ' / ' + cards.length + ' 条要点';
+      return;
+    }
     var all = container.querySelectorAll('.cloze-term');
     var hidden = container.querySelectorAll('.cloze-term.hidden');
-    if (hidden.length > 0 || ui.outlineCloze) {
-      counter.textContent = '挖空自测中：已揭晓 ' + (all.length - hidden.length) + ' / ' + all.length + ' 词';
+    if (hidden.length > 0 || ui.outlineRecall === 'cloze') {
+      counter.textContent = '挖空自测：已揭晓 ' + (all.length - hidden.length) + ' / ' + all.length + ' 词';
     } else {
       counter.textContent = '本页共 ' + all.length + ' 个核心采分词';
     }
   }
 
   // ==========================================================================
-  // 3. 50 道巩固选择题刷题引擎
+  // 3. 60 道巩固选择题刷题引擎（双乱序 + 定向刷题 + 答对连跳）
   // ==========================================================================
+  function shuffleQuestionOptions(q) {
+    var letters = ['A', 'B', 'C', 'D'];
+    var items = q.options.map(function (optStr) {
+      var origKey = optStr.charAt(0);
+      var body = optStr.slice(2).trim();
+      return { body: body, isCorrect: q.answer.indexOf(origKey) !== -1 };
+    });
+    for (var i = items.length - 1; i > 0; i--) {
+      var j = Math.floor(Math.random() * (i + 1));
+      var t = items[i]; items[i] = items[j]; items[j] = t;
+    }
+    var newOpts = [];
+    var newAns = [];
+    items.forEach(function (it, idx) {
+      var k = letters[idx];
+      newOpts.push(k + '. ' + it.body);
+      if (it.isCorrect) newAns.push(k);
+    });
+    return Object.assign({}, q, { options: newOpts, answer: newAns });
+  }
+
   function initQuizSession() {
-    var pool = QUIZ.filter(function (q) {
-      if (ui.quizScope === 'all') return true;
-      if (ui.quizScope === 'single') return q.type === 'single';
-      if (ui.quizScope === 'multi') return q.type === 'multi';
-      if (ui.quizScope === 'wrong') return state.wrongIds.indexOf(q.id) !== -1;
-      return q.module === ui.quizScope;
-    }).slice();
+    clearTimeout(ui.quizAutoTimer);
+    var pool = [];
+    if (ui.quizScope.indexOf('topic:') === 0) {
+      var tid = ui.quizScope.slice(6);
+      var item = OUTLINE.find(function (x) { return x.id === tid; });
+      pool = item ? getLinkedQuizForTopic(item).slice() : [];
+    } else if (ui.quizScope.indexOf('singleId:') === 0) {
+      var qid = parseInt(ui.quizScope.slice(9), 10);
+      pool = QUIZ.filter(function (q) { return q.id === qid; });
+    } else {
+      pool = QUIZ.filter(function (q) {
+        if (ui.quizScope === 'all') return true;
+        if (ui.quizScope === 'single') return q.type === 'single';
+        if (ui.quizScope === 'multi') return q.type === 'multi';
+        if (ui.quizScope === 'wrong') return state.wrongIds.indexOf(q.id) !== -1;
+        return q.module === ui.quizScope;
+      }).slice();
+    }
 
     if (ui.quizShuffle) {
       for (var i = pool.length - 1; i > 0; i--) {
         var j = Math.floor(Math.random() * (i + 1));
         var tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp;
       }
+      pool = pool.map(shuffleQuestionOptions);
     }
     ui.quizList = pool;
     ui.quizIdx = 0;
     ui.quizAnswers = {};
     ui.quizChecked = {};
     ui.quizExamSubmitted = false;
-    ui.quizStartTs = Date.now();
   }
 
   function arraysEqual(a, b) {
     if (!a || !b || a.length !== b.length) return false;
-    var sa = a.slice().sort().join(',');
-    var sb = b.slice().sort().join(',');
-    return sa === sb;
+    return a.slice().sort().join(',') === b.slice().sort().join(',');
   }
 
   function renderQuiz() {
@@ -598,30 +871,43 @@
       initQuizSession();
     }
 
+    var singleCount = QUIZ.filter(function (x) { return x.type === 'single'; }).length;
+    var multiCount = QUIZ.filter(function (x) { return x.type === 'multi'; }).length;
+
     var scopes = [
-      { id: 'all', lbl: '全部 50 题' },
+      { id: 'all', lbl: '全部 ' + QUIZ.length + ' 题' },
       { id: 'm1', lbl: '模块一 Q1–Q4' },
       { id: 'm2', lbl: '模块二 Q5–Q8' },
       { id: 'm3', lbl: '模块三 Q9–Q13' },
       { id: 'm4', lbl: '模块四 Q14+全会' },
-      { id: 'single', lbl: '单选 35 题' },
-      { id: 'multi', lbl: '多选 15 题' },
+      { id: 'single', lbl: '单选 ' + singleCount + ' 题' },
+      { id: 'multi', lbl: '多选 ' + multiCount + ' 题' },
       { id: 'wrong', lbl: '错题本 (' + state.wrongIds.length + ')' }
     ];
 
+    var specialScopeTag = '';
+    if (ui.quizScope.indexOf('topic:') === 0) {
+      var ti = OUTLINE.find(function (x) { return x.id === ui.quizScope.slice(6); });
+      specialScopeTag = '<button type="button" class="filter-pill active" id="btn-clear-special-scope">🎯 定向：' + esc(ti ? ti.num : '') + ' (' + ui.quizList.length + '题) ×</button>';
+    } else if (ui.quizScope.indexOf('singleId:') === 0) {
+      specialScopeTag = '<button type="button" class="filter-pill active" id="btn-clear-special-scope">🔍 检索直达题 ×</button>';
+    }
+
     var headerHtml =
       '<div class="card">' +
-        '<div class="quiz-config">' +
+        '<div class="quiz-config" style="margin-bottom:0;">' +
           '<div class="pill-bar">' +
+            specialScopeTag +
             scopes.map(function (s) {
               return '<button type="button" class="filter-pill ' + (ui.quizScope === s.id ? 'active' : '') + '" data-qscope="' + s.id + '">' + esc(s.lbl) + '</button>';
             }).join('') +
           '</div>' +
-          '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">' +
+          '<div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center;">' +
             '<button type="button" class="btn btn-sm ' + (ui.quizMode === 'practice' ? 'btn-primary' : '') + '" id="qmode-practice">即时解析</button>' +
             '<button type="button" class="btn btn-sm ' + (ui.quizMode === 'exam' ? 'btn-primary' : '') + '" id="qmode-exam">考场整卷</button>' +
-            '<button type="button" class="btn btn-sm ' + (ui.quizShuffle ? 'btn-soft' : '') + '" id="qmode-shuffle">' + (ui.quizShuffle ? '🔀 已乱序' : '顺序出题') + '</button>' +
-            '<button type="button" class="btn btn-sm" id="qmode-restart">重新开始</button>' +
+            '<button type="button" class="btn btn-sm ' + (ui.quizShuffle ? 'btn-soft' : '') + '" id="qmode-shuffle" title="同时打乱题序与 A/B/C/D 选项顺序">' + (ui.quizShuffle ? '🔀 题+选项双乱序' : '顺序出题') + '</button>' +
+            (ui.quizMode === 'practice' ? '<button type="button" class="btn btn-sm ' + (state.quizAutoNext ? 'btn-ok' : '') + '" id="qmode-autonext" title="答对后自动跳到下一题，答错停留看解析">' + (state.quizAutoNext ? '⚡ 答对连跳:开' : '⚡ 答对连跳:关') + '</button>' : '') +
+            '<button type="button" class="btn btn-sm" id="qmode-restart">重来</button>' +
           '</div>' +
         '</div>' +
       '</div>';
@@ -631,8 +917,8 @@
         '<div class="card" style="text-align:center;padding:42px 20px;">' +
           '<div style="font-size:32px;margin-bottom:8px;">🎉</div>' +
           '<h3 style="margin:0 0 8px;">错题本已清空！</h3>' +
-          '<p style="color:var(--ink-3);margin:0 0 16px;">目前没有待攻克的错题，可以切换回“全部 50 题”或开启乱序巩固。</p>' +
-          '<button type="button" class="btn btn-primary" id="btn-back-all-quiz">刷全部 50 题</button>' +
+          '<p style="color:var(--ink-3);margin:0 0 16px;">目前没有待攻克的错题，建议开启“题+选项双乱序”再刷一轮防蒙猜。</p>' +
+          '<button type="button" class="btn btn-primary" id="btn-back-all-quiz">刷全部 ' + QUIZ.length + ' 题</button>' +
         '</div>';
       bindQuizHeaderEvents(el);
       var ba = document.getElementById('btn-back-all-quiz');
@@ -640,12 +926,8 @@
       return;
     }
 
-    // 考场整卷交卷后的成绩单
     if (ui.quizMode === 'exam' && ui.quizExamSubmitted) {
-      var correctTotal = 0;
-      var wrongAttempted = 0;
-      var unansweredTotal = 0;
-      var scoreTotal = 0;
+      var correctTotal = 0, wrongAttempted = 0, unansweredTotal = 0, scoreTotal = 0;
       var maxScore = ui.quizList.length * 2;
       var modStats = { m1: [0, 0], m2: [0, 0], m3: [0, 0], m4: [0, 0] };
       ui.quizList.forEach(function (q) {
@@ -703,9 +985,7 @@
       bindQuizHeaderEvents(el);
       document.getElementById('btn-retry-exam').onclick = function () { initQuizSession(); renderQuiz(); };
       var dw = document.getElementById('btn-drill-wrong');
-      if (dw) dw.onclick = function () {
-        ui.quizScope = 'wrong'; ui.quizMode = 'practice'; initQuizSession(); renderQuiz();
-      };
+      if (dw) dw.onclick = function () { ui.quizScope = 'wrong'; ui.quizMode = 'practice'; initQuizSession(); renderQuiz(); };
       return;
     }
 
@@ -767,7 +1047,7 @@
         ) : '') +
 
         '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-top:18px;">' +
-          '<div style="display:flex;gap:8px;">' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
             '<button type="button" class="btn btn-sm" id="btn-q-prev" ' + (ui.quizIdx === 0 ? 'disabled' : '') + '>← 上一题</button>' +
             (ui.quizMode === 'practice' && q.type === 'multi' && !isChecked
               ? '<button type="button" class="btn btn-primary btn-sm" id="btn-q-submit-multi" ' + (sel.length === 0 ? 'disabled' : '') + '>确认提交多选</button>'
@@ -792,7 +1072,10 @@
         if (q.type === 'single') {
           ui.quizAnswers[q.id] = [key];
           if (ui.quizMode === 'practice') {
-            gradeSingleOrMulti(q);
+            var ok = gradeSingleOrMulti(q);
+            renderQuiz();
+            maybeAutoAdvance(ok);
+            return;
           }
         } else {
           var cur = (ui.quizAnswers[q.id] || []).slice();
@@ -805,34 +1088,35 @@
     });
 
     var sm = document.getElementById('btn-q-submit-multi');
-    if (sm) sm.onclick = function () { gradeSingleOrMulti(q); renderQuiz(); };
+    if (sm) sm.onclick = function () {
+      var ok = gradeSingleOrMulti(q);
+      renderQuiz();
+      maybeAutoAdvance(ok);
+    };
 
     var rw = document.getElementById('btn-remove-wrong');
     if (rw) rw.onclick = function () {
       state.wrongIds = state.wrongIds.filter(function (id) { return id !== q.id; });
       saveState();
-      toast('已从错题本移除第 ' + q.id + ' 题');
+      toast('已从错题本移除该题');
       initQuizSession();
       renderQuiz();
     };
 
     var bp = document.getElementById('btn-q-prev');
-    if (bp) bp.onclick = function () { if (ui.quizIdx > 0) { ui.quizIdx--; renderQuiz(); } };
+    if (bp) bp.onclick = function () { clearTimeout(ui.quizAutoTimer); if (ui.quizIdx > 0) { ui.quizIdx--; renderQuiz(); } };
     var bn = document.getElementById('btn-q-next');
-    if (bn) bn.onclick = function () { if (ui.quizIdx < ui.quizList.length - 1) { ui.quizIdx++; renderQuiz(); } };
+    if (bn) bn.onclick = function () { clearTimeout(ui.quizAutoTimer); if (ui.quizIdx < ui.quizList.length - 1) { ui.quizIdx++; renderQuiz(); } };
 
     var bf = document.getElementById('btn-q-finish-exam');
     if (bf) bf.onclick = function () {
       ui.quizList.forEach(function (item) {
         var ua = ui.quizAnswers[item.id] || [];
-        if (ua.length === 0) return; // 未作答不污染错题本与统计
+        if (ua.length === 0) return;
         var ok = arraysEqual(ua, item.answer);
         state.quizStats.answered++;
-        if (ok) {
-          state.quizStats.correct++;
-        } else if (state.wrongIds.indexOf(item.id) === -1) {
-          state.wrongIds.push(item.id);
-        }
+        if (ok) state.quizStats.correct++;
+        else if (state.wrongIds.indexOf(item.id) === -1) state.wrongIds.push(item.id);
       });
       saveState();
       ui.quizExamSubmitted = true;
@@ -841,14 +1125,27 @@
 
     el.querySelectorAll('[data-jump-qi]').forEach(function (dot) {
       dot.onclick = function () {
+        clearTimeout(ui.quizAutoTimer);
         ui.quizIdx = parseInt(dot.getAttribute('data-jump-qi'), 10);
         renderQuiz();
       };
     });
   }
 
+  function maybeAutoAdvance(isRight) {
+    if (!isRight || !state.quizAutoNext || ui.quizMode !== 'practice') return;
+    if (ui.quizIdx >= ui.quizList.length - 1) return;
+    clearTimeout(ui.quizAutoTimer);
+    ui.quizAutoTimer = setTimeout(function () {
+      if (ui.tab === 'quiz' && ui.quizIdx < ui.quizList.length - 1) {
+        ui.quizIdx++;
+        renderQuiz();
+      }
+    }, 680);
+  }
+
   function gradeSingleOrMulti(q) {
-    if (ui.quizChecked[q.id]) return;
+    if (ui.quizChecked[q.id]) return arraysEqual(ui.quizAnswers[q.id] || [], q.answer);
     ui.quizChecked[q.id] = true;
     var ok = arraysEqual(ui.quizAnswers[q.id] || [], q.answer);
     state.quizStats.answered++;
@@ -858,9 +1155,13 @@
       state.wrongIds.push(q.id);
     }
     saveState();
+    return ok;
   }
 
   function bindQuizHeaderEvents(el) {
+    var clr = document.getElementById('btn-clear-special-scope');
+    if (clr) clr.onclick = function () { ui.quizScope = 'all'; initQuizSession(); renderQuiz(); };
+
     el.querySelectorAll('[data-qscope]').forEach(function (btn) {
       btn.onclick = function () {
         ui.quizScope = btn.getAttribute('data-qscope');
@@ -868,22 +1169,26 @@
         renderQuiz();
       };
     });
-    document.getElementById('qmode-practice').onclick = function () {
-      ui.quizMode = 'practice'; initQuizSession(); renderQuiz();
-    };
-    document.getElementById('qmode-exam').onclick = function () {
-      ui.quizMode = 'exam'; initQuizSession(); renderQuiz();
-    };
+    document.getElementById('qmode-practice').onclick = function () { ui.quizMode = 'practice'; initQuizSession(); renderQuiz(); };
+    document.getElementById('qmode-exam').onclick = function () { ui.quizMode = 'exam'; initQuizSession(); renderQuiz(); };
     document.getElementById('qmode-shuffle').onclick = function () {
-      ui.quizShuffle = !ui.quizShuffle; initQuizSession(); renderQuiz();
+      ui.quizShuffle = !ui.quizShuffle;
+      initQuizSession();
+      renderQuiz();
+      toast(ui.quizShuffle ? '已开启题目+选项双乱序' : '已恢复顺序出题');
     };
-    document.getElementById('qmode-restart').onclick = function () {
-      initQuizSession(); renderQuiz(); toast('已重置本轮刷题');
+    var an = document.getElementById('qmode-autonext');
+    if (an) an.onclick = function () {
+      state.quizAutoNext = !state.quizAutoNext;
+      saveState();
+      renderQuiz();
+      toast(state.quizAutoNext ? '已开启：答对自动连跳下一题' : '已关闭答对连跳');
     };
+    document.getElementById('qmode-restart').onclick = function () { initQuizSession(); renderQuiz(); toast('已重置本轮刷题'); };
   }
 
   // ==========================================================================
-  // 4. 闪卡速记队列
+  // 4. 闪卡速记队列（含手机左右滑动手势）
   // ==========================================================================
   function initFlashcardQueue() {
     var list = FLASHCARDS.filter(function (c) {
@@ -893,6 +1198,21 @@
     }).slice();
     ui.fcQueue = list;
     ui.fcFlipped = false;
+  }
+
+  function rateCurrentFlashcard(r) {
+    if (!ui.fcQueue.length) return;
+    var card = ui.fcQueue[0];
+    state.fcStatus[card.id] = r;
+    saveState();
+    ui.fcQueue.shift();
+    if (r === 'again') {
+      ui.fcQueue.splice(Math.min(2, ui.fcQueue.length), 0, card);
+    } else if (r === 'hard') {
+      ui.fcQueue.push(card);
+    }
+    ui.fcFlipped = false;
+    renderFlashcards();
   }
 
   function renderFlashcards() {
@@ -947,7 +1267,7 @@
         '<div class="flashcard" id="fc-card" tabindex="0" role="button" aria-label="点击翻转闪卡">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;">' +
             '<span class="chip chip-s">' + esc(card.tag) + '</span>' +
-            '<span style="font-size:12px;color:var(--ink-3);">' + (ui.fcFlipped ? '已翻开答案' : '先在脑中回忆，再点击 / 按 Space 翻面') + '</span>' +
+            '<span style="font-size:12px;color:var(--ink-3);">' + (ui.fcFlipped ? '翻开后可按 1/2/3 或左右滑动评分' : '先回忆再轻点 / 按 Space 翻面') + '</span>' +
           '</div>' +
           '<div class="flashcard-front">' + esc(card.front) + '</div>' +
           (ui.fcFlipped
@@ -965,35 +1285,25 @@
       '</div>';
 
     bindFcTopEvents(el);
-    document.getElementById('fc-card').onclick = function () {
-      ui.fcFlipped = !ui.fcFlipped;
-      renderFlashcards();
+    var fcEl = document.getElementById('fc-card');
+    var touchStartX = 0;
+    fcEl.ontouchstart = function (e) { if (e.touches && e.touches[0]) touchStartX = e.touches[0].clientX; };
+    fcEl.ontouchend = function (e) {
+      if (!ui.fcFlipped || !e.changedTouches || !e.changedTouches[0]) return;
+      var dx = e.changedTouches[0].clientX - touchStartX;
+      if (dx > 65) { rateCurrentFlashcard('good'); toast('右滑标记：✓ 掌握'); }
+      else if (dx < -65) { rateCurrentFlashcard('again'); toast('左滑标记：✕ 重来'); }
     };
+    fcEl.onclick = function () { ui.fcFlipped = !ui.fcFlipped; renderFlashcards(); };
+
     el.querySelectorAll('[data-fc-rate]').forEach(function (btn) {
-      btn.onclick = function () {
-        var r = btn.getAttribute('data-fc-rate');
-        state.fcStatus[card.id] = r;
-        saveState();
-        ui.fcQueue.shift();
-        if (r === 'again') {
-          var insertAt = Math.min(2, ui.fcQueue.length);
-          ui.fcQueue.splice(insertAt, 0, card);
-        } else if (r === 'hard') {
-          ui.fcQueue.push(card);
-        }
-        ui.fcFlipped = false;
-        renderFlashcards();
-      };
+      btn.onclick = function () { rateCurrentFlashcard(btn.getAttribute('data-fc-rate')); };
     });
   }
 
   function bindFcTopEvents(el) {
     el.querySelectorAll('[data-fccat]').forEach(function (btn) {
-      btn.onclick = function () {
-        ui.fcCat = btn.getAttribute('data-fccat');
-        initFlashcardQueue();
-        renderFlashcards();
-      };
+      btn.onclick = function () { ui.fcCat = btn.getAttribute('data-fccat'); initFlashcardQueue(); renderFlashcards(); };
     });
     document.getElementById('fc-shuffle').onclick = function () {
       for (var i = ui.fcQueue.length - 1; i > 0; i--) {
@@ -1088,10 +1398,7 @@
       '</div>';
 
     bindClozeInteractions(el);
-    document.getElementById('btn-plenum-cloze').onclick = function () {
-      ui.plenumCloze = !ui.plenumCloze;
-      renderPlenum();
-    };
+    document.getElementById('btn-plenum-cloze').onclick = function () { ui.plenumCloze = !ui.plenumCloze; renderPlenum(); };
     var cs = document.getElementById('confuse-search');
     if (cs) {
       cs.oninput = function (e) {
@@ -1114,7 +1421,7 @@
   }
 
   // ==========================================================================
-  // 6. 模拟大题限时作答与采分点自评
+  // 6. 模拟大题限时作答 + 字数条 + 采分点自评 + 示范提纲
   // ==========================================================================
   function stopMockTimer() {
     if (ui.mockTimerId) { clearInterval(ui.mockTimerId); ui.mockTimerId = null; }
@@ -1134,17 +1441,25 @@
     var checks = state.mockChecks[mock.id] || {};
     var maxScore = mock.checklist.reduce(function (a, b) { return a + b.score; }, 0);
     var myScore = mock.checklist.reduce(function (a, b, idx) { return a + (checks[idx] ? b.score : 0); }, 0);
+    var targetChars = mock.targetChars || 800;
+    var charPct = Math.min(100, Math.round((draft.length / targetChars) * 100));
+
+    var tabLabels = [
+      '模拟卷 A（五中党建 40分）',
+      '模拟卷 B（十五五科经 40分）',
+      '模拟卷 C（论述三连 60分）',
+      '模拟卷 D（生态民生外交 40分）'
+    ];
 
     el.innerHTML =
       '<div class="card">' +
         '<div class="section-head" style="margin-bottom:10px;">' +
-          '<h2 class="section-title">高仿真主观大题模拟与采分点自评</h2>' +
-          '<span class="section-sub">先限时列提纲/作答，再展开评分细则逐项核分</span>' +
+          '<h2 class="section-title">高仿真主观大题模拟与采分点自评（共 4 套）</h2>' +
+          '<span class="section-sub">先限时列提纲/作答，再对照采分点核分与高分范例复盘</span>' +
         '</div>' +
         '<div class="pill-bar">' +
           MOCKS.map(function (m, i) {
-            var lbl = ['模拟卷 A（五中党建 40分）', '模拟卷 B（十五五科技经济 40分）', '模拟卷 C（论述三连 60分）'][i] || m.title;
-            return '<button type="button" class="filter-pill ' + (m.id === mock.id ? 'active' : '') + '" data-pick-mock="' + m.id + '">' + esc(lbl) + '</button>';
+            return '<button type="button" class="filter-pill ' + (m.id === mock.id ? 'active' : '') + '" data-pick-mock="' + m.id + '">' + esc(tabLabels[i] || m.title) + '</button>';
           }).join('') +
         '</div>' +
       '</div>' +
@@ -1169,16 +1484,19 @@
           }).join('') +
         '</div>' +
 
-        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:13px;color:var(--ink-3);">' +
-          '<span>作答草稿区（自动本地保存，建议先写“总判断 + 第一/第二/第三骨架词”）</span>' +
-          '<span id="mock-char-count">已写 ' + draft.length + ' 字</span>' +
+        '<textarea class="mock-textarea" id="mock-draft" placeholder="在此输入你的分点提纲或完整作答（自动本地保存）...">' + esc(draft) + '</textarea>' +
+        '<div class="char-meter">' +
+          '<span id="mock-char-count">已写 ' + draft.length + ' / 建议 ' + targetChars + ' 字</span>' +
+          '<div class="progress-track"><div class="progress-fill" id="mock-char-fill" style="width:' + charPct + '%;background:' + (charPct >= 100 ? 'var(--ok)' : 'var(--accent)') + ';"></div></div>' +
         '</div>' +
-        '<textarea class="mock-textarea" id="mock-draft" placeholder="在此输入你的分点提纲或完整作答...">' + esc(draft) + '</textarea>' +
 
         '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-top:16px;">' +
-          '<button type="button" class="btn ' + (ui.mockShowRubric ? 'btn-soft' : 'btn-primary') + '" id="mock-toggle-rubric">' +
-            (ui.mockShowRubric ? '收起采分点评分细则 ▲' : '📝 展开采分点清单进行自评打分 ▼') +
-          '</button>' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+            '<button type="button" class="btn ' + (ui.mockShowRubric ? 'btn-soft' : 'btn-primary') + ' btn-sm" id="mock-toggle-rubric">' +
+              (ui.mockShowRubric ? '收起采分点清单 ▲' : '📝 展开采分点自评 ▼') +
+            '</button>' +
+            (mock.sampleOutline ? '<button type="button" class="btn ' + (ui.mockShowSample ? 'btn-soft' : '') + ' btn-sm" id="mock-toggle-sample">' + (ui.mockShowSample ? '收起参考范例 ▲' : '🌟 查看高分示范提纲 ▼') + '</button>' : '') +
+          '</div>' +
           '<span style="font-size:15px;font-weight:800;color:var(--accent-ink);">自评得分：' + myScore + ' / ' + maxScore + ' 分</span>' +
         '</div>' +
 
@@ -1196,6 +1514,13 @@
             }).join('') +
           '</div>'
         ) : '') +
+
+        (ui.mockShowSample && mock.sampleOutline ? (
+          '<div class="full-answer-box" style="margin-top:14px;">' +
+            '<div class="full-answer-toggle" style="cursor:default;"><span>🌟 高分答题示范骨架（理论 + 材料 + 全会结合）</span></div>' +
+            '<div class="full-answer-body">' + esc(mock.sampleOutline) + '</div>' +
+          '</div>'
+        ) : '') +
       '</div>';
 
     el.querySelectorAll('[data-pick-mock]').forEach(function (btn) {
@@ -1205,6 +1530,7 @@
         var nextM = MOCKS.find(function (m) { return m.id === ui.mockId; }) || MOCKS[0];
         ui.mockRemainSec = nextM.minutes * 60;
         ui.mockShowRubric = false;
+        ui.mockShowSample = false;
         renderMock();
       };
     });
@@ -1240,14 +1566,20 @@
     ta.oninput = function (e) {
       state.mockDrafts[mock.id] = e.target.value;
       saveState();
+      var len = e.target.value.length;
       var cc = document.getElementById('mock-char-count');
-      if (cc) cc.textContent = '已写 ' + e.target.value.length + ' 字';
+      if (cc) cc.textContent = '已写 ' + len + ' / 建议 ' + targetChars + ' 字';
+      var fill = document.getElementById('mock-char-fill');
+      if (fill) {
+        var p = Math.min(100, Math.round((len / targetChars) * 100));
+        fill.style.width = p + '%';
+        fill.style.background = p >= 100 ? 'var(--ok)' : 'var(--accent)';
+      }
     };
 
-    document.getElementById('mock-toggle-rubric').onclick = function () {
-      ui.mockShowRubric = !ui.mockShowRubric;
-      renderMock();
-    };
+    document.getElementById('mock-toggle-rubric').onclick = function () { ui.mockShowRubric = !ui.mockShowRubric; renderMock(); };
+    var ts = document.getElementById('mock-toggle-sample');
+    if (ts) ts.onclick = function () { ui.mockShowSample = !ui.mockShowSample; renderMock(); };
 
     el.querySelectorAll('[data-ck]').forEach(function (row) {
       row.onclick = function () {
@@ -1261,22 +1593,136 @@
   }
 
   // ==========================================================================
-  // 7. 备份与设置弹窗
+  // 7. 全站瞬搜弹窗（🔍 / 快捷键 /）
   // ==========================================================================
+  function openGlobalSearchModal() {
+    var root = document.getElementById('modal-root');
+    root.innerHTML =
+      '<div class="modal-backdrop" id="cmd-bg">' +
+        '<div class="cmd-card" role="dialog" aria-label="全站瞬搜">' +
+          '<div class="cmd-head">' +
+            '<span style="font-size:17px;">🔍</span>' +
+            '<input type="search" id="cmd-input" class="cmd-input" placeholder="搜任意关键词（如：从严治吏 / 飞来峰 / 新质生产力 / 三不腐）..." autocomplete="off" />' +
+            '<button type="button" class="icon-btn" id="cmd-close" aria-label="关闭">×</button>' +
+          '</div>' +
+          '<div class="cmd-results" id="cmd-results"></div>' +
+        '</div>' +
+      '</div>';
+
+    function close() { root.innerHTML = ''; }
+    document.getElementById('cmd-close').onclick = close;
+    document.getElementById('cmd-bg').onclick = function (e) { if (e.target.id === 'cmd-bg') close(); };
+
+    var input = document.getElementById('cmd-input');
+    var resBox = document.getElementById('cmd-results');
+
+    function renderResults(rawKw) {
+      var kw = (rawKw || '').trim().toLowerCase();
+      if (!kw) {
+        resBox.innerHTML =
+          '<div style="padding:10px 4px;font-size:12.5px;color:var(--ink-3);">热门速查词（点击即搜）：</div>' +
+          '<div class="pill-bar" style="margin-bottom:8px;">' +
+            ['习近平党建思想', '新质生产力', '从严治吏', '四个不是', '三不腐', '飞来峰', '十五五', '亲诚惠容'].map(function (t) {
+              return '<button type="button" class="filter-pill" data-hot-kw="' + t + '">' + t + '</button>';
+            }).join('') +
+          '</div>';
+        resBox.querySelectorAll('[data-hot-kw]').forEach(function (b) {
+          b.onclick = function () { input.value = b.getAttribute('data-hot-kw'); renderResults(input.value); input.focus(); };
+        });
+        return;
+      }
+
+      var hits = [];
+      OUTLINE.forEach(function (it) {
+        var blob = [it.num, it.title, it.chapter, it.tags.join(' '), it.skeleton.join(' '), it.points.map(function (p) { return stripCloze(p.text); }).join(' '), stripCloze(it.plenum), (state.notes && state.notes[it.id]) || ''].join(' ').toLowerCase();
+        if (blob.indexOf(kw) !== -1) {
+          hits.push({ kind: '提纲', cls: 'chip-s', title: it.num + ' · ' + it.title, sub: it.chapter, action: function () { close(); openQuestion(it.id); } });
+        }
+      });
+      QUIZ.forEach(function (q) {
+        var blob = (q.ref + ' ' + q.stem + ' ' + q.options.join(' ') + ' ' + q.explanation).toLowerCase();
+        if (blob.indexOf(kw) !== -1) {
+          hits.push({ kind: '选择题', cls: 'chip-b', title: '第 ' + q.id + ' 题：' + q.stem.slice(0, 42) + (q.stem.length > 42 ? '…' : ''), sub: q.ref + ' ｜ ' + q.explanation.slice(0, 44) + '…', action: function () { close(); ui.quizScope = 'singleId:' + q.id; ui.quizMode = 'practice'; initQuizSession(); switchTab('quiz'); } });
+        }
+      });
+      FLASHCARDS.forEach(function (fc) {
+        var blob = (fc.tag + ' ' + fc.front + ' ' + fc.back).toLowerCase();
+        if (blob.indexOf(kw) !== -1) {
+          hits.push({ kind: '闪卡', cls: 'chip-a', title: fc.front, sub: fc.tag, action: function () { close(); ui.fcCat = 'all'; initFlashcardQueue(); ui.fcQueue = [fc].concat(ui.fcQueue.filter(function (x) { return x.id !== fc.id; })); ui.fcFlipped = false; switchTab('flashcards'); } });
+        }
+      });
+      CONFUSING.forEach(function (cf) {
+        var blob = (cf.group + ' ' + stripCloze(cf.items)).toLowerCase();
+        if (blob.indexOf(kw) !== -1) {
+          hits.push({ kind: '易混词', cls: 'chip-ext', title: cf.group, sub: stripCloze(cf.items).slice(0, 56) + '…', action: function () { close(); ui.confuseSearch = rawKw.trim(); switchTab('plenum'); } });
+        }
+      });
+
+      if (!hits.length) {
+        resBox.innerHTML = '<div style="text-align:center;padding:24px;color:var(--ink-3);font-size:13.5px;">未找到包含 “' + esc(rawKw) + '” 的知识点</div>';
+        return;
+      }
+
+      var limited = hits.slice(0, 20);
+      resBox.innerHTML = limited.map(function (h, i) {
+        return (
+          '<button type="button" class="cmd-item" data-hit="' + i + '">' +
+            '<div style="min-width:0;flex:1;">' +
+              '<div class="cmd-title">' + esc(h.title) + '</div>' +
+              '<div class="cmd-sub">' + esc(h.sub) + '</div>' +
+            '</div>' +
+            '<span class="chip ' + h.cls + '" style="flex-shrink:0;">' + h.kind + '</span>' +
+          '</button>'
+        );
+      }).join('');
+      resBox.querySelectorAll('[data-hit]').forEach(function (btn) {
+        btn.onclick = function () { limited[parseInt(btn.getAttribute('data-hit'), 10)].action(); };
+      });
+    }
+
+    input.oninput = function (e) { renderResults(e.target.value); };
+    input.onkeydown = function (e) { if (e.key === 'Escape') close(); };
+    renderResults('');
+    setTimeout(function () { input.focus(); }, 20);
+  }
+
+  // ==========================================================================
+  // 8. 备份、一键口令同步与重置弹窗
+  // ==========================================================================
+  function encodeSyncCode(obj) {
+    return 'XG1:' + btoa(unescape(encodeURIComponent(JSON.stringify(obj))));
+  }
+
+  function decodeSyncCode(str) {
+    var clean = String(str || '').trim();
+    if (clean.indexOf('XG1:') === 0) clean = clean.slice(4);
+    var jsonStr = decodeURIComponent(escape(atob(clean)));
+    return JSON.parse(jsonStr);
+  }
+
   function openBackupModal() {
     var root = document.getElementById('modal-root');
+    var code = encodeSyncCode(state);
     root.innerHTML =
       '<div class="modal-backdrop" id="modal-bg">' +
         '<div class="modal-card">' +
-          '<div class="section-head" style="margin-bottom:12px;">' +
-            '<h3 class="section-title">学习进度备份与设置</h3>' +
+          '<div class="section-head" style="margin-bottom:10px;">' +
+            '<h3 class="section-title">跨设备同步、备份与设置</h3>' +
             '<button type="button" class="icon-btn" id="modal-close">×</button>' +
           '</div>' +
-          '<p style="font-size:13.5px;color:var(--ink-2);margin:0 0 16px;">你的 14 题背诵状态、9 天打卡、50 题错题本、闪卡掌握度与模拟大题草稿均自动保存在本机浏览器中。如需在电脑与手机间迁移，可导出/导入 JSON 备份。</p>' +
-          '<div style="display:flex;flex-direction:column;gap:10px;">' +
-            '<button type="button" class="btn btn-primary" id="btn-export-json">📤 导出学习进度备份 (.json)</button>' +
-            '<label class="btn" style="cursor:pointer;">📥 导入进度备份 (.json)<input type="file" id="input-import-json" accept="application/json" style="display:none;" /></label>' +
-            '<button type="button" class="btn" style="color:var(--err);border-color:var(--err-bd);" id="btn-reset-all">🗑 清空全部学习进度（重置）</button>' +
+          '<p style="font-size:13px;color:var(--ink-2);margin:0 0 12px;">所有背诵进度、个人便签、9 天打卡、60 题错题本与模拟草稿均保存在本机浏览器中。用<strong>一键同步口令</strong>发到微信文件传输助手，即可 2 秒同步到手机/iPad！</p>' +
+          '<div style="margin-bottom:12px;">' +
+            '<div style="font-size:12.5px;font-weight:800;margin-bottom:4px;">📱 一键口令同步（电脑 ↔ 手机 / 平板）</div>' +
+            '<textarea class="sync-code-box" id="sync-code-input" placeholder="点击下方复制本机口令，或在此粘贴另一台设备的 XG1:... 口令">' + esc(code) + '</textarea>' +
+            '<div style="display:flex;gap:8px;margin-top:6px;">' +
+              '<button type="button" class="btn btn-primary btn-sm" style="flex:1;" id="btn-copy-sync">📋 复制本机同步口令</button>' +
+              '<button type="button" class="btn btn-soft btn-sm" style="flex:1;" id="btn-apply-sync">📥 粘贴口令恢复进度</button>' +
+            '</div>' +
+          '</div>' +
+          '<div style="display:flex;flex-direction:column;gap:8px;padding-top:10px;border-top:1px solid var(--border);">' +
+            '<button type="button" class="btn btn-sm" id="btn-export-json">📤 导出 JSON 文件备份</button>' +
+            '<label class="btn btn-sm" style="cursor:pointer;">📂 导入 JSON 文件备份<input type="file" id="input-import-json" accept="application/json" style="display:none;" /></label>' +
+            '<button type="button" class="btn btn-sm" style="color:var(--err);border-color:var(--err-bd);" id="btn-reset-all">🗑 清空全部学习进度（重置）</button>' +
           '</div>' +
         '</div>' +
       '</div>';
@@ -1284,6 +1730,34 @@
     function close() { root.innerHTML = ''; }
     document.getElementById('modal-close').onclick = close;
     document.getElementById('modal-bg').onclick = function (e) { if (e.target.id === 'modal-bg') close(); };
+
+    var syncBox = document.getElementById('sync-code-input');
+    document.getElementById('btn-copy-sync').onclick = function () {
+      var val = encodeSyncCode(state);
+      syncBox.value = val;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(val).then(function () { toast('已复制同步口令，发到手机粘贴即可恢复'); }).catch(function () {
+          syncBox.select(); document.execCommand('copy'); toast('已复制同步口令');
+        });
+      } else {
+        syncBox.select(); document.execCommand('copy'); toast('已复制同步口令');
+      }
+    };
+    document.getElementById('btn-apply-sync').onclick = function () {
+      try {
+        var obj = decodeSyncCode(syncBox.value);
+        state = Object.assign(defaultState(), obj);
+        saveState();
+        applyThemeAndFont();
+        initQuizSession();
+        initFlashcardQueue();
+        close();
+        renderCurrentTab();
+        toast('✅ 跨设备学习进度已同步恢复');
+      } catch (e) {
+        toast('同步口令格式无效，请检查是否完整粘贴 XG1:... 口令');
+      }
+    };
 
     document.getElementById('btn-export-json').onclick = function () {
       var blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
@@ -1315,7 +1789,7 @@
     };
 
     document.getElementById('btn-reset-all').onclick = function () {
-      if (!confirm('确定要清空所有背诵状态、错题本和模拟草稿吗？此操作不可撤销。')) return;
+      if (!confirm('确定要清空所有背诵状态、便签、错题本和模拟草稿吗？此操作不可撤销。')) return;
       state = defaultState();
       saveState();
       applyThemeAndFont();
@@ -1328,7 +1802,7 @@
   }
 
   // ==========================================================================
-  // 8. 全局事件与键盘快捷键
+  // 9. 全局初始化与快捷键
   // ==========================================================================
   function initApp() {
     applyThemeAndFont();
@@ -1340,6 +1814,8 @@
     document.querySelectorAll('[data-tab]').forEach(function (btn) {
       btn.onclick = function () { switchTab(btn.getAttribute('data-tab')); };
     });
+
+    document.getElementById('btn-global-search').onclick = openGlobalSearchModal;
 
     document.getElementById('btn-theme').onclick = function () {
       var i = THEMES.indexOf(state.theme);
@@ -1358,16 +1834,24 @@
 
     document.getElementById('btn-backup').onclick = openBackupModal;
 
-    // 键盘快捷键（输入法/输入框聚焦时自动忽略）
     document.addEventListener('keydown', function (e) {
       var tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+      if (e.key === 'Escape') {
+        var mr = document.getElementById('modal-root');
+        if (mr && mr.innerHTML) { mr.innerHTML = ''; return; }
+      }
       if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+
+      if (e.key === '/') {
+        e.preventDefault();
+        openGlobalSearchModal();
+        return;
+      }
 
       if (ui.tab === 'outline' && ui.outlineViewMode === 'detail') {
         if (e.code === 'Space') {
           e.preventDefault();
-          ui.outlineCloze = !ui.outlineCloze;
-          renderOutline();
+          cycleRecallMode();
         } else if (e.key === 'ArrowLeft') {
           var i1 = OUTLINE.findIndex(function (x) { return x.id === ui.outlineId; });
           if (i1 > 0) openQuestion(OUTLINE[i1 - 1].id);
@@ -1382,8 +1866,7 @@
           renderFlashcards();
         } else if (ui.fcFlipped && (e.key === '1' || e.key === '2' || e.key === '3')) {
           var map = { '1': 'again', '2': 'hard', '3': 'good' };
-          var btn = document.querySelector('[data-fc-rate="' + map[e.key] + '"]');
-          if (btn) btn.click();
+          rateCurrentFlashcard(map[e.key]);
         }
       } else if (ui.tab === 'quiz' && ui.quizList.length > 0 && !ui.quizExamSubmitted) {
         if (e.key === 'ArrowLeft' && ui.quizIdx > 0) { ui.quizIdx--; renderQuiz(); }
@@ -1402,12 +1885,12 @@
       }
     });
 
-    // 注册 PWA Service Worker（仅在 http/https 下生效，file:// 不报错）
     if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
       navigator.serviceWorker.register('./sw.js').catch(function () {});
     }
 
     renderHome();
+    updateMobileDock();
   }
 
   document.addEventListener('DOMContentLoaded', initApp);
